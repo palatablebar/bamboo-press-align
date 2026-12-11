@@ -93,3 +93,41 @@ class BenchmarkReport:
             "peak_memory_kib": round(self.peak_memory_kib, 2),
             "final_parity_digest": self.final_parity_digest,
         }
+
+
+@dataclass(frozen=True)
+class ConcurrencyResumeReport:
+    """Evidence that concurrent out-of-order batches plus restart reconcile to the whole batch."""
+
+    passed: bool
+    batches: int
+    per_batch_items: int
+    concurrent_error_count: int
+    concurrent_errors: tuple[str, ...]
+    committed_revision: int
+    restart_count: int
+    reconcile_performed: bool
+    reconcile_revision: int | None
+    order_independent: bool
+    reference_parity_digest: str
+    resumed_parity_digest: str
+    weights_max_abs_diff: float
+    details: dict[str, object]
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "passed": self.passed,
+            "batches": self.batches,
+            "per_batch_items": self.per_batch_items,
+            "concurrent_error_count": self.concurrent_error_count,
+            "concurrent_errors": list(self.concurrent_errors),
+            "committed_revision": self.committed_revision,
+            "restart_count": self.restart_count,
+            "reconcile_performed": self.reconcile_performed,
+            "reconcile_revision": self.reconcile_revision,
+            "order_independent": self.order_independent,
+            "reference_parity_digest": self.reference_parity_digest,
+            "resumed_parity_digest": self.resumed_parity_digest,
+            "weights_max_abs_diff": self.weights_max_abs_diff,
+            "details": self.details,
+        }

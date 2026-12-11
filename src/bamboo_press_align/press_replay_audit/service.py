@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import math
 import random
+import tempfile
+import threading
 import time
 import tracemalloc
+from pathlib import Path
 from typing import Sequence
 
 from bamboo_press_align.char_grad_scheduler import CharGradSchedulerService, RevisionFenceError
@@ -19,6 +22,7 @@ from bamboo_press_align.lamination_wal_db import (
 from bamboo_press_align.platen_batch_intake import IntakePolicy, PlatenBatchIntakeService, PlatenReading
 from bamboo_press_align.press_replay_audit.contracts import (
     BenchmarkReport,
+    ConcurrencyResumeReport,
     FaultReplayReport,
     ParityModeReport,
     SixModeParityAudit,
@@ -279,4 +283,121 @@ class PressReplayAuditService:
         return BenchmarkReport(
             items, len(chunks), elapsed_ms, float(items) / max(elapsed_ms / 1000.0, 1e-6),
             p95_ms, float(peak_bytes) / 1024.0, combined.parity_digest,
+        )
+
+    def run_concurrency_resume_audit(
+        self,
+        batches: int = 8,
+        per_batch: int = 12,
+        seed: int = 20261211,
+        restart_between_phases: bool = True,
+    ) -> ConcurrencyResumeReport:
+        """Verify concurrent out-of-order submission + restart reconcile == whole batch.
+
+        The reference run ingests every reading as a single whole batch.  The
+        scenario run splits the same readings into chunks, submits them from
+        worker threads in each of two service lifetimes (simulating an
+        interruption/restart), then calls the canonical resume reconciliation.
+        The final digest and light weights must match the reference exactly.
+        """
+        from bamboo_press_align.pipeline import BambooPressPipeline
+
+        if batches <= 0 or per_batch <= 0:
+            raise ValueError("batches and per_batch must be positive")
+
+        chunks = [generate_press_readings(count=per_batch, seed=seed + i) for i in range(batches)]
+        all_readings = [row for chunk in chunks for row in chunk]
+        errors: list[str] = []
+
+        with tempfile.TemporaryDirectory(prefix="bpa-resume-") as tmpdir:
+            tmp_path = Path(tmpdir)
+            reference_db = str(tmp_path / "reference.sqlite3")
+            scenario_db = str(tmp_path / "scenario.sqlite3")
+
+            ref_pipe = BambooPressPipeline(db_path=reference_db)
+            try:
+                ref_pipe.ingest_batch("whole-batch-reference", all_readings, expected_revision=0)
+                ref_state = ref_pipe.get_state()
+                ref_digest = str(ref_state["parity_digest"])
+                ref_weights = tuple(float(w) for w in ref_state["weight_state"]["weights"])  # type: ignore[index]
+            finally:
+                ref_pipe.close()
+
+            half = max(1, batches // 2)
+
+            def _submit(pipe: BambooPressPipeline, indices: Sequence[int]) -> None:
+                def _worker(i: int) -> None:
+                    try:
+                        pipe.ingest_batch(f"conc-batch-{i:03d}", chunks[i])
+                    except Exception as exc:  # noqa: BLE001 - collected for the report
+                        errors.append(f"batch-{i:03d}:{type(exc).__name__}:{str(exc)[:160]}")
+
+                threads = [threading.Thread(target=_worker, args=(i,), daemon=True) for i in indices]
+                for thread in threads:
+                    thread.start()
+                for thread in threads:
+                    thread.join(timeout=30.0)
+
+            restart_count = 0
+            pipe = BambooPressPipeline(db_path=scenario_db)
+            try:
+                _submit(pipe, range(half))
+                if not restart_between_phases:
+                    # Both arrival phases hit the same service lifetime.
+                    _submit(pipe, range(half, batches))
+            finally:
+                pipe.close()
+
+            if restart_between_phases:
+                # Simulate a service interruption: new process lifetime, durable WAL.
+                restart_count += 1
+                pipe = BambooPressPipeline(db_path=scenario_db)
+                try:
+                    _submit(pipe, range(half, batches))
+                finally:
+                    pipe.close()
+
+            # Final continuation lifetime performs the canonical resume reconciliation.
+            restart_count += 1
+            pipe = BambooPressPipeline(db_path=scenario_db)
+            try:
+                resume = pipe.reconcile_resume(verify_shuffle=True)
+                state = pipe.get_state()
+                resumed_digest = str(state["parity_digest"])
+                resumed_weights = tuple(float(w) for w in state["weight_state"]["weights"])  # type: ignore[index]
+                reconcile_performed = bool(resume.get("performed"))
+                reconcile_revision = resume.get("revision_id")
+                canonical = resume.get("canonical") or {}
+                order_independent = bool(canonical.get("order_independent", False))  # type: ignore[union-attr]
+                head_revision = int(state["current_revision"])
+            finally:
+                pipe.close()
+
+        weight_diff = max(abs(a - b) for a, b in zip(ref_weights, resumed_weights))
+        passed = (
+            not errors
+            and resumed_digest == ref_digest
+            and weight_diff <= 1e-12
+            and reconcile_performed
+            and order_independent
+        )
+        return ConcurrencyResumeReport(
+            passed=passed,
+            batches=batches,
+            per_batch_items=per_batch,
+            concurrent_error_count=len(errors),
+            concurrent_errors=tuple(errors),
+            committed_revision=head_revision - (1 if reconcile_performed else 0),
+            restart_count=restart_count,
+            reconcile_performed=reconcile_performed,
+            reconcile_revision=int(reconcile_revision) if reconcile_revision is not None else None,
+            order_independent=order_independent,
+            reference_parity_digest=ref_digest,
+            resumed_parity_digest=resumed_digest,
+            weights_max_abs_diff=weight_diff,
+            details={
+                "total_items": len(all_readings),
+                "reconcile_weight_diff": weight_diff,
+                "note": "Concurrent chunks were submitted from threads across two service lifetimes.",
+            },
         )

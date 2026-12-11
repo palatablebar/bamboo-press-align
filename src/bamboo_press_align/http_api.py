@@ -17,11 +17,28 @@ from bamboo_press_align.void_outlier_fence import FenceRevisionError
 ROUTE_CATALOG: tuple[dict[str, str], ...] = (
     {"method": "GET", "path": "/healthz", "summary": "Liveness and WAL ledger readiness check"},
     {"method": "GET", "path": "/routes", "summary": "List available HTTP endpoints"},
-    {"method": "POST", "path": "/api/v1/platen/batches", "summary": "Ingest and align a platen micro-batch"},
-    {"method": "GET", "path": "/api/v1/platen/state", "summary": "Inspect current revision, weights, and fence"},
+    {"method": "POST", "path": "/api/v1/platen/batches", "summary": "Ingest and align a platen micro-batch (single submission entry; char-stratified, empty/stale masked)"},
+    {"method": "GET", "path": "/api/v1/platen/state", "summary": "Inspect current revision, per-char weights, normalization, and fence"},
     {"method": "POST", "path": "/api/v1/platen/rollback", "summary": "Roll back revision and fence downstream modules"},
+    {"method": "POST", "path": "/api/v1/platen/reconcile", "summary": "Replay durable frames after interruption/reordering and align to the canonical whole-batch result"},
+    {"method": "POST", "path": "/api/v1/platen/resume", "summary": "Alias of /api/v1/platen/reconcile for service-continuation runs"},
+    {"method": "POST", "path": "/api/v1/platen/merge-plan", "summary": "Decide cross-layer batch merges with char-safe drift bounds and rationale"},
+    {"method": "POST", "path": "/api/v1/platen/plan-merges", "summary": "Alias of /api/v1/platen/merge-plan"},
     {"method": "POST", "path": "/api/v1/platen/audit", "summary": "Run six-mode parity audit on demand"},
 )
+
+RECONCILE_PATHS = frozenset({"/api/v1/platen/reconcile", "/api/v1/platen/resume"})
+MERGE_PLAN_PATHS = frozenset({"/api/v1/platen/merge-plan", "/api/v1/platen/plan-merges"})
+
+_FRESHNESS_KEYS = ("freshness_watermark_ts_ms", "as_of_ts_ms", "now_ts_ms", "reference_ts_ms", "batch_ts_ms")
+
+
+def _first_int(payload: dict[str, Any], keys: tuple[str, ...]) -> int | None:
+    for key in keys:
+        value = payload.get(key)
+        if value is not None:
+            return int(value)
+    return None
 
 
 class PressApiDispatcher:
@@ -54,6 +71,7 @@ class PressApiDispatcher:
                     "service": "bamboo-press-align",
                     "current_revision": state["current_revision"],
                     "journal_mode": state["journal_mode"],
+                    "char_grades": list((state.get("char_strata") or {}).get("grades", {}).keys()),  # type: ignore[union-attr]
                 }
 
             if upper_method == "GET" and clean_path == "/routes":
@@ -71,11 +89,15 @@ class PressApiDispatcher:
                     }
                 exp_rev = payload.get("expected_revision")
                 cutoff = payload.get("causal_cutoff_ts_ms")
+                watermark = _first_int(payload, _FRESHNESS_KEYS)
+                min_resin_rev = payload.get("min_resin_formula_rev")
                 result = self._pipeline.ingest_batch(
                     batch_key=batch_key,
                     readings=readings,
                     expected_revision=int(exp_rev) if exp_rev is not None else None,
                     causal_cutoff_ts_ms=int(cutoff) if cutoff is not None else None,
+                    freshness_watermark_ts_ms=watermark,
+                    min_resin_formula_rev=int(min_resin_rev) if min_resin_rev is not None else None,
                 )
                 return int(HTTPStatus.OK), result
 
@@ -85,6 +107,36 @@ class PressApiDispatcher:
                 target_rev = int(payload["target_revision"])
                 reason = str(payload.get("reason", "api_rollback"))
                 result = self._pipeline.rollback_revision(target_revision=target_rev, reason=reason)
+                return int(HTTPStatus.OK), result
+
+            if upper_method == "POST" and clean_path in RECONCILE_PATHS:
+                exp_rev = payload.get("expected_revision")
+                cutoff = payload.get("causal_cutoff_ts_ms")
+                watermark = _first_int(payload, _FRESHNESS_KEYS)
+                result = self._pipeline.reconcile_resume(
+                    expected_revision=int(exp_rev) if exp_rev is not None else None,
+                    causal_cutoff_ts_ms=int(cutoff) if cutoff is not None else None,
+                    freshness_watermark_ts_ms=watermark,
+                    verify_shuffle=bool(payload.get("verify_shuffle", True)),
+                    write=bool(payload.get("write", True)),
+                    reason=str(payload.get("reason", "api_resume_reconcile")),
+                )
+                return int(HTTPStatus.OK), result
+
+            if upper_method == "POST" and clean_path in MERGE_PLAN_PATHS:
+                batches = payload.get("batches")
+                from_ledger = bool(payload.get("from_ledger", False))
+                if not from_ledger and not isinstance(batches, list):
+                    return int(HTTPStatus.BAD_REQUEST), {
+                        "error": "batches (list of {batch_key, readings}) is required unless from_ledger=true"
+                    }
+                policy = payload.get("policy")
+                result = self._pipeline.plan_cross_layer_merges(
+                    batches=batches if isinstance(batches, list) else None,
+                    from_ledger=from_ledger,
+                    policy=policy if isinstance(policy, dict) else None,
+                    execute=bool(payload.get("execute", False)),
+                )
                 return int(HTTPStatus.OK), result
 
             if upper_method == "POST" and clean_path == "/api/v1/platen/audit":

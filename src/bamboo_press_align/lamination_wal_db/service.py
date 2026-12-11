@@ -38,6 +38,14 @@ SCHEMA_STMTS: tuple[str, ...] = (
     "revocation_id INTEGER PRIMARY KEY AUTOINCREMENT, batch_key TEXT NOT NULL UNIQUE,"
     " revoked_at_revision INTEGER NOT NULL, reason TEXT NOT NULL,"
     " retracted_aggregate_json TEXT NOT NULL, created_at_ms INTEGER NOT NULL);",
+    # Durable raw batch frames so a service interruption can replay and
+    # reconcile the complete whole-batch result after restart.
+    "CREATE TABLE IF NOT EXISTS batch_payloads ("
+    "batch_key TEXT PRIMARY KEY, payload_json TEXT NOT NULL,"
+    " intake_options_json TEXT NOT NULL DEFAULT '{}', created_at_ms INTEGER NOT NULL);",
+    # Per carbonization-stratum (light/deep/...) model checkpoints keyed by revision.
+    "CREATE TABLE IF NOT EXISTS char_stratum_states ("
+    "revision_id INTEGER PRIMARY KEY, strata_json TEXT NOT NULL);",
 )
 
 INSERT_REV_SQL = (
@@ -124,6 +132,26 @@ class LaminationWalDbService:
             created_at_ms=int(row["created_at_ms"]),
         )
 
+    def _store_char_strata(self, revision_id: int, strata_json: str | None) -> None:
+        if strata_json is None:
+            return
+        self._conn.execute(
+            "INSERT INTO char_stratum_states (revision_id, strata_json) VALUES (?, ?)"
+            " ON CONFLICT(revision_id) DO UPDATE SET strata_json = excluded.strata_json;",
+            (revision_id, strata_json),
+        )
+
+    def _store_batch_payload(
+        self, batch_key: str, payload_json: str | None, intake_options_json: str | None, now_ms: int
+    ) -> None:
+        if payload_json is None:
+            return
+        self._conn.execute(
+            "INSERT INTO batch_payloads (batch_key, payload_json, intake_options_json, created_at_ms)"
+            " VALUES (?, ?, ?, ?) ON CONFLICT(batch_key) DO NOTHING;",
+            (batch_key, payload_json, intake_options_json or "{}", now_ms),
+        )
+
     def initialize_genesis(
         self,
         weight_state: WeightState,
@@ -131,6 +159,7 @@ class LaminationWalDbService:
         fence_state: VoidFenceState,
         empty_aggregate: PlatenShardAggregate,
         parity_digest: str,
+        strata_json: str | None = None,
     ) -> RevisionRecord:
         """Idempotently initialize revision 0 checkpoint in the WAL ledger."""
         with self._lock:
@@ -144,6 +173,7 @@ class LaminationWalDbService:
                     0, None, "init", None, weight_state, norm_snapshot, fence_state,
                     empty_aggregate, parity_digest, _now_ms(),
                 )
+                self._store_char_strata(0, strata_json)
                 self._conn.execute("INSERT INTO ledger_head (id, current_revision, max_revision_id) VALUES (1, 0, 0);")
                 self._conn.execute("COMMIT;")
                 return self.get_revision(0)
@@ -189,6 +219,9 @@ class LaminationWalDbService:
         batch_aggregate: PlatenShardAggregate, cumulative_aggregate: PlatenShardAggregate,
         parity_digest: str, weight_state: WeightState,
         norm_snapshot: NormalizationSnapshot, fence_state: VoidFenceState,
+        payload_json: str | None = None,
+        intake_options_json: str | None = None,
+        strata_json: str | None = None,
     ) -> CommitReceipt:
         """Atomically persist a committed batch with idempotency and optimistic locking."""
         with self._lock:
@@ -215,6 +248,8 @@ class LaminationWalDbService:
                     new_rev, cur_rev, "commit", batch_key, w_fixed, norm_snapshot,
                     f_fixed, cumulative_aggregate, parity_digest, now_ms,
                 )
+                self._store_char_strata(new_rev, strata_json)
+                self._store_batch_payload(batch_key, payload_json, intake_options_json, now_ms)
                 self._conn.execute(
                     "INSERT OR REPLACE INTO platen_commits (batch_key, revision_id, payload_digest,"
                     " parity_digest, sample_count, aggregate_json, status, created_at_ms)"
@@ -232,6 +267,7 @@ class LaminationWalDbService:
         self, batch_key: str, expected_revision: int, reason: str,
         updated_cumulative: PlatenShardAggregate, updated_parity_digest: str,
         weight_state: WeightState, norm_snapshot: NormalizationSnapshot, fence_state: VoidFenceState,
+        strata_json: str | None = None,
     ) -> RevocationReceipt:
         """Revoke a previously committed batch and advance revision atomically."""
         with self._lock:
@@ -252,12 +288,79 @@ class LaminationWalDbService:
                     new_rev, cur_rev, "revocation", batch_key, weight_state, norm_snapshot,
                     fence_state, updated_cumulative, updated_parity_digest, now_ms,
                 )
+                self._store_char_strata(new_rev, strata_json)
                 self._conn.execute("UPDATE ledger_head SET current_revision = ?, max_revision_id = ? WHERE id = 1;", (new_rev, new_rev))
                 self._conn.execute("COMMIT;")
                 return RevocationReceipt(batch_key, new_rev, reason, int(row["sample_count"]), updated_parity_digest)
             except Exception:
                 self._conn.execute("ROLLBACK;")
                 raise
+
+    def commit_reconciliation(
+        self,
+        expected_revision: int,
+        cumulative_aggregate: PlatenShardAggregate,
+        parity_digest: str,
+        weight_state: WeightState,
+        norm_snapshot: NormalizationSnapshot,
+        fence_state: VoidFenceState,
+        strata_json: str,
+        reason: str = "canonical_whole_batch_reconcile",
+    ) -> RevisionRecord:
+        """Persist a canonical whole-batch reconciliation checkpoint atomically."""
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE;")
+            try:
+                cur_rev, max_rev = self._require_head(expected_revision, "Reconciliation")
+                new_rev, now_ms = max_rev + 1, _now_ms()
+                w_fixed = WeightState(weight_state.weights, weight_state.velocity, weight_state.step_index, new_rev)
+                f_fixed = VoidFenceState(
+                    new_rev, fence_state.observed_batches, fence_state.baseline_mse,
+                    fence_state.baseline_mse_var, fence_state.quarantined_bays,
+                )
+                self._insert_revision(
+                    new_rev, cur_rev, "reconcile", None, w_fixed, norm_snapshot,
+                    f_fixed, cumulative_aggregate, parity_digest, now_ms,
+                )
+                self._store_char_strata(new_rev, strata_json)
+                self._conn.execute("UPDATE ledger_head SET current_revision = ?, max_revision_id = ? WHERE id = 1;", (new_rev, new_rev))
+                self._conn.execute("COMMIT;")
+                record = self.get_revision(new_rev)
+                return record
+            except Exception:
+                self._conn.execute("ROLLBACK;")
+                raise
+
+    def get_char_strata(self, revision_id: int) -> dict[str, object] | None:
+        """Return the serialized per-char-stratum checkpoint for a revision."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT strata_json FROM char_stratum_states WHERE revision_id = ?;", (revision_id,)
+            ).fetchone()
+            return json.loads(str(row["strata_json"])) if row is not None else None
+
+    def list_committed_payloads(self) -> list[dict[str, object]]:
+        """Return durable raw payloads for all currently committed batches in revision order."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT p.batch_key AS batch_key, p.payload_json AS payload_json,"
+                " p.intake_options_json AS intake_options_json, c.revision_id AS revision_id"
+                " FROM batch_payloads p"
+                " JOIN platen_commits c ON c.batch_key = p.batch_key"
+                " WHERE c.status = 'committed'"
+                " ORDER BY c.revision_id ASC, p.batch_key ASC;"
+            ).fetchall()
+            payloads: list[dict[str, object]] = []
+            for row in rows:
+                payloads.append(
+                    {
+                        "batch_key": str(row["batch_key"]),
+                        "readings": json.loads(str(row["payload_json"])),
+                        "intake_options": json.loads(str(row["intake_options_json"] or "{}")),
+                        "revision_id": int(row["revision_id"]),
+                    }
+                )
+            return payloads
 
     def rollback_to_revision(self, target_revision: int, reason: str = "operator_rollback") -> RollbackReceipt:
         """Atomically roll back ledger head and mark superseded commits as rolled back."""

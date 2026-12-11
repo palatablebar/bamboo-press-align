@@ -3,7 +3,9 @@
     "shard_count": 4,
     "allow_duplicate_billets": false,
     "min_platen_temp_c": -50.0,
-    "max_platen_temp_c": 10000000000.0
+    "max_platen_temp_c": 10000000000.0,
+    "stale_max_age_ms": null,
+    "min_resin_formula_rev": null
   },
   "normalization": {
     "decimal_precision": 34,
@@ -24,6 +26,20 @@
     "drift_warning_threshold": 2.2,
     "min_baseline_samples": 4,
     "temperature_scale": 1.0
+  },
+  "char_strata": {
+    "enabled": true,
+    "default_grade": "light",
+    "isolate_deep": true
+  },
+  "merge_planner": {
+    "max_time_span_ms": 3600000,
+    "max_group_batches": 6,
+    "max_group_samples": 4000,
+    "max_estimate_drift_mpa": 0.25,
+    "allow_cross_char": false,
+    "per_batch_fixed_ms": 12.0,
+    "drift_scale_floor": 1e-6
   },
   "ledger": {
     "db_path": ":memory:",

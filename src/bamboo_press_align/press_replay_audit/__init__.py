@@ -2,6 +2,7 @@
 
 from bamboo_press_align.press_replay_audit.contracts import (
     BenchmarkReport,
+    ConcurrencyResumeReport,
     FaultReplayReport,
     ParityModeReport,
     SixModeParityAudit,
@@ -13,6 +14,7 @@ from bamboo_press_align.press_replay_audit.service import (
 
 __all__ = [
     "BenchmarkReport",
+    "ConcurrencyResumeReport",
     "FaultReplayReport",
     "ParityModeReport",
     "PressReplayAuditService",
